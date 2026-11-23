@@ -177,6 +177,11 @@ module Private : sig
       Eio_unix.Private.Fork_action.t
     (** The pivot root fork action. *)
 
+    val pause : Unix.file_descr -> Eio_unix.Private.Fork_action.t
+    (** Will pause the child process until a single byte is written to the write
+        end of the piper. User's should pass in the reading end to the fork
+        action. *)
+
     val configure_user_namespace :
       process_mgr:_ Eio.Process.mgr -> pid:int -> uns_map -> uns_map -> unit
     (** Uses [newuidmap] and [newgidmap] to confgiure the namespaces based on
@@ -184,8 +189,14 @@ module Private : sig
   end
 
   val fork_actions :
-    Eio_unix.Private.Fork_action.t list -> int * Unix.file_descr
-  (** [fork_actions actions] will fork a new process and return the
-      [(pid, pid_fd)] of the parent and the child. Unlike most of the APIs, this
-      allows you to run actions and then carry on with OCaml code. *)
+    ?run_before_return:(int -> unit) ->
+    Eio_unix.Private.Fork_action.t list ->
+    int * Unix.file_descr
+  (** [fork_actions ?run_before_return actions] will fork a new process and
+      return the [(pid, pid_fd)] of the parent and the child. Unlike most of the
+      APIs, this allows you to run actions and then carry on with OCaml code.
+
+      [run_before_return] is a function that will run in the parent before
+      returning the child process. Use this to configure user namespaces and
+      unpause any pause actions. *)
 end

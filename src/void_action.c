@@ -37,6 +37,7 @@ ISC License */
 #include <limits.h>
 #include <signal.h>
 #include <string.h>
+#include <grp.h>
 #include <sys/mount.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -410,6 +411,20 @@ static void action_pivot_root(int errors, value v_config) {
 
 CAMLprim value void_fork_pivot_root(value v_unit) {
   return Val_fork_fn(action_pivot_root);
+}
+
+static void action_drop_groups(int errors, value v_config) {
+  int result;
+
+  result = setgroups(0, NULL);
+
+  if (result < 0) {
+    eio_unix_fork_error(errors, "setgroups", errno);
+  }
+}
+
+CAMLprim value void_fork_drop_groups(value v_unit) {
+  return Val_fork_fn(action_drop_groups);
 }
 
 #define String_array_val(v) *((char ***)Data_custom_val(v))

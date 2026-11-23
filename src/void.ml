@@ -55,6 +55,14 @@ let _mount ~(src : string) ~(target : string) (type_ : Mount.Types.t)
   Fork_action.
     { run = (fun k -> k (Obj.repr (action_mount, src, target, type_, flags))) }
 
+external action_drop_groups : unit -> Fork_action.fork_fn
+  = "void_fork_drop_groups"
+
+let action_drop_groups = action_drop_groups ()
+
+let drop_groups () =
+  Fork_action.{ run = (fun k -> k (Obj.repr (action_drop_groups, ()))) }
+
 external action_pivot_root : unit -> Fork_action.fork_fn
   = "void_fork_pivot_root"
 
@@ -215,7 +223,7 @@ let actions ~pause v : Fork_action.t list =
     if root_mode = R then Mount.Flags.ms_rdonly else Mount.Flags.empty
   in
   let mounts = pivot_root root root_flags tmpfs mounts in
-  [ mounts; fds ] @ pause @ e
+  [ mounts; fds ] @ pause @ (drop_groups () :: e)
 
 let rootfs ~mode path v = { v with rootfs = Some (path, false, mode) }
 
@@ -257,12 +265,12 @@ let default_maps ~subuid ~subgid =
   in
   let subuid =
     read_subs ~username subuid
-    |> Option.map (fun (s, len) -> [ (1, s, len) ])
+    |> Option.map (fun (s, len) -> [ (1, s, min 65535 len) ])
     |> Option.value ~default:[]
   in
   let subgid =
     read_subs ~username subgid
-    |> Option.map (fun (s, len) -> [ (1, s, len) ])
+    |> Option.map (fun (s, len) -> [ (1, s, min 65535 len) ])
     |> Option.value ~default:[]
   in
   let root_uid = (0, uid, 1) in
@@ -365,23 +373,16 @@ module Private = struct
       pivot_root root root_flags false mounts
 
     let configure_user_namespace = configure_user_namespace
+    let pause = pause
   end
 
-  let read_all fd =
-    let buf = Buffer.create 16 in
-    let bs = Bytes.create 16 in
-    Eio_unix.Fd.use_exn "read_all" fd @@ fun fd ->
-    let rec loop () =
-      match Unix.read fd bs 0 16 with
-      | 0 | (exception End_of_file) -> Buffer.contents buf
-      | exception Unix.Unix_error (Unix.EAGAIN, _, _) -> loop ()
-      | n ->
-          Buffer.add_bytes buf (Bytes.sub bs 0 n);
-          loop ()
-    in
-    loop ()
+  let rec read_response fd =
+    let buf = Bytes.create 256 in
+    match Eio_posix.Low_level.read fd buf 0 (Bytes.length buf) with
+    | 0 -> ""
+    | n -> Bytes.sub_string buf 0 n ^ read_response fd
 
-  let fork_actions actions =
+  let fork_actions ?run_before_return actions =
     let actions = actions in
     with_pipe @@ fun errors_r errors_w ->
     Eio_unix.Private.Fork_action.with_actions actions @@ fun c_actions ->
@@ -394,8 +395,11 @@ module Private = struct
     match pid with
     | 0 -> (pid, pid_fd)
     | _ -> (
+        Option.iter (fun f -> f pid) run_before_return;
         Fd.close errors_w;
-        match read_all errors_r with
-        | "" -> (pid, pid_fd)
+        match read_response errors_r with
+        | "" ->
+            Fmt.pr "Trying to return\n%!";
+            (pid, pid_fd)
         | msg -> Fmt.failwith "fork actions failed: %s" msg)
 end

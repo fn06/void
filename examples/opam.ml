@@ -7,16 +7,20 @@ let () =
   Switch.run @@ fun sw ->
   let fs = env#fs in
   let proc = env#process_mgr in
-  let alpine_img = Image.get_image ~fs ~proc "ocaml/opam:alpine" in
+  let img = Image.get_image ~fs ~proc "ocaml/opam:debian" in
   let open Void in
-  let args = [ "/bin/sh"; "-c"; "whoami" ] in
+  let args = [ "/bin/sh" ] in
   let uids, gids =
     Void.default_maps ~subuid:(env#fs / "/etc/subuid")
       ~subgid:(env#fs / "/etc/subgid")
   in
   let void =
-    empty |> rootfs ~mode:R alpine_img
-    |> fork_actions [ Eio_unix.Private.Fork_action.setuid 1000 ]
+    empty |> rootfs ~mode:RW img
+    |> fork_actions
+         [
+           Eio_unix.Private.Fork_action.setgid 1000;
+           Eio_unix.Private.Fork_action.setuid 1000;
+         ]
     |> uid_map uids |> gid_map gids |> exec args
   in
   let t = Void.spawn ~process_mgr:env#process_mgr ~sw void in
