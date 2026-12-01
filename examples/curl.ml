@@ -11,10 +11,13 @@ let () =
   let open Void in
   let args =
     let l = Array.length Sys.argv in
-    if l <= 1 then [ "/bin/ls"; "-l" ]
+    if l <= 1 then [ "echo"; "No args supplied" ]
     else Array.sub Sys.argv 1 (l - 1) |> Array.to_list
   in
-  let void = empty |> rootfs ~mode:R alpine_img |> exec args in
+  let pasta_network = Void.Network.pasta proc in
+  let void =
+    empty |> rootfs ~mode:RW alpine_img |> network pasta_network |> exec args
+  in
   let t = Void.spawn ~process_mgr:env#process_mgr ~sw void in
   let status = Promise.await (Void.exit_status t) in
   Eio.traceln "Status: %a" Void.pp_exit_status status

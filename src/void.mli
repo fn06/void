@@ -86,11 +86,23 @@ val mount : mount -> 'a config -> 'a config
     You can use {! network} to specify the name of the network device you wish
     to be included in the namespace. *)
 
+module Network : sig
+  type t
+  (** A network backend *)
+
+  val empty : t
+  (** The default empty backend. *)
+
+  val pasta : _ Eio.Process.mgr -> t
+  (** Use the [pasta] network backend. Calling this function will check if pasta
+      exists. *)
+end
+
 val network :
-  string ->
+  Network.t ->
   < rootfs : 'r ; network : no ; exec : 'e > config ->
   < rootfs : 'r ; network : yes ; exec : 'e > config
-(** Add a network device *)
+(** Add a network device backend. *)
 
 (** {2 User namespaces}
 

@@ -10,18 +10,30 @@ type yes = Yes
 type no = No
 type uns_map = (int * int * int) list
 
+module Network = struct
+  type t = Empty | Pasta
+
+  let empty = Empty
+
+  let pasta process_mgr =
+    let _version =
+      Eio.Process.parse_out process_mgr Eio.Buf_read.take_all
+        [ "pasta"; "--version" ]
+    in
+    Pasta
+end
+
 type 'a config = {
   args : (executor * string list) option;
   rootfs : (string * bool * mode) option;
   mounts : mount list;
-  network : network;
+  network : Network.t;
   uid_map : uns_map;
   gid_map : uns_map;
   extra_actions : Eio_unix.Private.Fork_action.t list;
 }
 
 and mount = { src : string; tgt : string; mode : int [@warning "-69"] }
-and network = { devices : string list }
 and executor = Program of string | File of Eio_unix.Fd.t
 
 (* Actions for namespacing *)
@@ -149,7 +161,7 @@ let empty =
     args = None;
     rootfs = None;
     mounts = [];
-    network = { devices = [] };
+    network = Network.empty;
     extra_actions = [];
     uid_map = [];
     gid_map = [];
@@ -180,6 +192,34 @@ let configure_user_namespace ~process_mgr ~pid uids gids =
   in
   let () = Eio.Process.run process_mgr gid_cmd in
   ()
+
+let configure_network_namespace ~sw ~process_mgr ~pid ~network_ready net =
+  match net with
+  | Network.Empty -> Eio.Condition.broadcast network_ready
+  | Network.Pasta ->
+      let tmp_pid = Filename.temp_file "void" "pasta.pid" in
+      Eio.Fiber.fork_daemon ~sw @@ fun () ->
+      let _ =
+        Eio.Process.spawn ~sw process_mgr
+          [
+            "pasta";
+            "--config-net";
+            "--foreground";
+            "--quiet";
+            "-P";
+            tmp_pid;
+            string_of_int pid;
+          ]
+      in
+      let () =
+        let waiting = ref true in
+        while !waiting do
+          let size = (Unix.stat tmp_pid).st_size in
+          if size > 0 then waiting := false else Eio_unix.sleep 0.1
+        done
+      in
+      Eio.Condition.broadcast network_ready;
+      `Stop_daemon
 
 let actions ~pause v : Fork_action.t list =
   let root, tmpfs, root_mode =
@@ -239,9 +279,7 @@ let fexec file args v =
   | Some fd -> { v with args = Some (File fd, "fexec" :: args) }
 
 let mount mount v = { v with mounts = mount :: v.mounts }
-
-let network device v =
-  { v with network = { devices = device :: v.network.devices } }
+let network device v = { v with network = device }
 
 let fork_actions actions v =
   { v with extra_actions = actions @ v.extra_actions }
@@ -297,10 +335,14 @@ let rec waitpid pid =
       status
   | exception Unix.Unix_error (EINTR, _, _) -> waitpid pid
 
-let need_pause v = v.uid_map <> [] || v.gid_map <> []
+let need_pause v =
+  v.uid_map <> [] || v.gid_map <> [] || v.network <> Network.Empty
 
-let handle_pause ~process_mgr v pid =
-  configure_user_namespace ~process_mgr ~pid v.uid_map v.gid_map
+let handle_pause ~sw ~process_mgr v pid =
+  let network_ready = Eio.Condition.create () in
+  configure_user_namespace ~process_mgr ~pid v.uid_map v.gid_map;
+  configure_network_namespace ~sw ~process_mgr ~pid ~network_ready v.network;
+  Eio.Condition.await_no_mutex network_ready
 
 let write_once_and_cleanup fd =
   Fun.protect ~finally:(fun () -> Unix.close fd) @@ fun () ->
@@ -322,7 +364,7 @@ let spawn ~process_mgr ~sw v =
       eio_spawn errors_w flags c_actions
     in
     if need_pause v then begin
-      handle_pause ~process_mgr v pid;
+      handle_pause ~sw ~process_mgr v pid;
       write_once_and_cleanup pause_w
     end;
     let pid_fd = Fd.of_unix ~sw ~seekable:false ~close_unix:true pid_fd in
@@ -398,8 +440,6 @@ module Private = struct
         Option.iter (fun f -> f pid) run_before_return;
         Fd.close errors_w;
         match read_response errors_r with
-        | "" ->
-            Fmt.pr "Trying to return\n%!";
-            (pid, pid_fd)
+        | "" -> (pid, pid_fd)
         | msg -> Fmt.failwith "fork actions failed: %s" msg)
 end
