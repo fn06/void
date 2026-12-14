@@ -36,7 +36,7 @@ type path = string
 type mode = R | RW
 (* Mounting modes *)
 
-type _ config
+type 'a config
 (** A configuration for a void process *)
 
 type mount
@@ -137,7 +137,7 @@ val default_maps :
 val fork_actions : Eio_unix.Private.Fork_action.t list -> 'a config -> 'a config
 (** An escape hatch to add more fork actions. *)
 
-val exec : string list -> 'a config -> 'a config
+val exec : ?env:string list -> string list -> 'a config -> 'a config
 (** Make a void configuration ready to be spawned. *)
 
 val fexec : _ Eio.File.ro -> string list -> 'a config -> 'a config
@@ -175,6 +175,21 @@ val pp_exit_status : Unix.process_status Fmt.t
 
 val to_eio_status : Unix.process_status -> Eio.Process.exit_status
 (** Convert a {! Unix.process_status} into an Eio status. *)
+
+(** {2 OCI Images}
+
+    We provide a very simple function for creating voids from OCI images. It
+    requires the Docker CLI tool to be installed. *)
+module Oci : sig
+  val to_void :
+    proc:_ Eio.Process.mgr ->
+    rootfs:_ Eio.Path.t ->
+    (int * int * int) list * (int * int * int) list ->
+    path list ->
+    path ->
+    < exec : yes ; network : no ; rootfs : yes > config
+  (** [to_void ~proc ~rootfs (uids, gids) exec img]. *)
+end
 
 (** {2 Private}
 

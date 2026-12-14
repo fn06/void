@@ -1,4 +1,7 @@
 open Eio.Std
+
+let ( / ) = Eio.Path.( / )
+
 module Process = Eio_posix.Low_level.Process
 module Trace = Eio.Private.Trace
 module Fd = Eio_unix.Fd
@@ -24,6 +27,7 @@ module Network = struct
 end
 
 type 'a config = {
+  env : string list;
   args : (executor * string list) option;
   rootfs : (string * bool * mode) option;
   mounts : mount list;
@@ -158,6 +162,7 @@ type path = string
 
 let empty =
   {
+    env = [];
     args = None;
     rootfs = None;
     mounts = [];
@@ -234,7 +239,8 @@ let actions ~pause v : Fork_action.t list =
         match program with
         | Program p ->
             [
-              Process.Fork_action.execve p ~env:[||] ~argv:(Array.of_list args);
+              Process.Fork_action.execve p ~env:(Array.of_list v.env)
+                ~argv:(Array.of_list args);
             ]
         | File fd ->
             Eio_unix.Fd.use_exn "fexec" fd @@ fun ufd ->
@@ -271,7 +277,8 @@ let tmp_rootfs ~mode v =
   let tmpdir = Filename.temp_dir "void-" "-tmpdir" in
   { v with rootfs = Some (tmpdir, true, mode) }
 
-let exec args v = { v with args = Some (Program (List.hd args), args) }
+let exec ?(env = []) args v =
+  { v with args = Some (Program (List.hd args), args); env }
 
 let fexec file args v =
   match Eio_unix.Resource.fd_opt file with
@@ -442,4 +449,115 @@ module Private = struct
         match read_response errors_r with
         | "" -> (pid, pid_fd)
         | msg -> Fmt.failwith "fork actions failed: %s" msg)
+end
+
+module Oci = struct
+  type t = {
+    rootfs : string;
+    user : string;
+    env : string list;
+    working_dir : string;
+  }
+
+  let replace_slash = String.map (function '/' -> '-' | c -> c)
+
+  let get_user proc image =
+    Eio.Process.parse_out proc Eio.Buf_read.take_all
+      [
+        "docker";
+        "image";
+        "inspect";
+        "--format";
+        {|{{.Config.User}}|};
+        "--";
+        image;
+      ]
+    |> String.trim
+
+  let get_env proc image =
+    Eio.Process.parse_out proc Eio.Buf_read.take_all
+      [
+        "docker";
+        "image";
+        "inspect";
+        "--format";
+        {|{{range .Config.Env}}{{print . "\x00"}}{{end}}|};
+        "--";
+        image;
+      ]
+    |> String.split_on_char '\x00'
+    |> List.map String.trim
+    |> List.filter (Fun.compose not (fun s -> s = ""))
+
+  let get_working_dir proc image =
+    Eio.Process.parse_out proc Eio.Buf_read.take_all
+      [
+        "docker";
+        "image";
+        "inspect";
+        "--format";
+        {|{{.Config.WorkingDir}}|};
+        "--";
+        image;
+      ]
+    |> String.trim
+
+  let get_image ~dir ~proc image =
+    let container_id =
+      Eio.Process.parse_out proc Eio.Buf_read.take_all
+        [ "docker"; "create"; "--"; image ]
+      |> String.trim
+    in
+    let tar = replace_slash image ^ ".tar.gz" in
+    let dir_s = Eio.Path.native_exn dir in
+    let () =
+      Eio.Process.run proc
+        [ "docker"; "export"; container_id; "-o"; Filename.concat dir_s tar ]
+    in
+    Eio.Path.mkdir ~perm:0o777 (dir / "rootfs");
+    let () =
+      Eio.Process.run proc
+        [
+          "tar";
+          "-xf";
+          Filename.concat dir_s tar;
+          "-C";
+          Filename.concat dir_s "rootfs";
+        ]
+    in
+    let rootfs = Filename.concat dir_s "rootfs" in
+    let user = get_user proc image in
+    let working_dir = get_working_dir proc image in
+    let env = get_env proc image in
+    { rootfs; user; working_dir; env }
+
+  let get_user_uid passwd user =
+    Eio.Path.load passwd |> String.split_on_char '\n'
+    |> List.map (String.split_on_char ':')
+    |> List.find_map (function
+      | u :: _ :: uid :: gid :: _ when String.equal user u ->
+          let uid = int_of_string_opt uid in
+          let gid = int_of_string_opt gid in
+          Option.product uid gid
+      | _ -> None)
+
+  let to_void ~proc ~rootfs:dir (umap, gmap) exec_args img =
+    let t = get_image ~proc ~dir img in
+    let uid = get_user_uid (dir / t.rootfs / "etc/passwd") t.user in
+    let actions =
+      match uid with
+      | None -> []
+      | Some (uid, gid) ->
+          [
+            Eio_unix.Private.Fork_action.setgid gid;
+            Eio_unix.Private.Fork_action.setuid uid;
+          ]
+    in
+    let config =
+      empty |> rootfs ~mode:RW t.rootfs |> uid_map umap |> gid_map gmap
+      |> fork_actions
+           ([ Eio_unix.Private.Fork_action.chdir t.working_dir ] @ actions)
+      |> exec ~env:t.env exec_args
+    in
+    config
 end
